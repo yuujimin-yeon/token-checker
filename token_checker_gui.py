@@ -1,12 +1,12 @@
 """
-Token Expiry Checker — โปรแกรมเช็กวันหมดอายุใบรับรองใน SafeNet eToken (หน้าตาแบบ minimal)
-- อ่านใบรับรองผ่าน PKCS#11 (ไม่ต้องใส่ PIN, ไม่ออกเน็ต)
-- เลือกใบรับรองที่ต้องการตรวจได้ / เลือกทั้งหมด
-- ธีมสว่าง / มืด
+Token Expiry Checker - shows when the certificates in a SafeNet eToken expire (minimal UI).
+- Reads certificates over PKCS#11 (no PIN required, works offline)
+- Check selected certificates, or all of them
+- Light / dark theme
 
-ติดตั้งก่อน:  pip install PyKCS11 cryptography
-ต้องติดตั้ง SafeNet Authentication Client (SAC) ไว้ในเครื่อง
-รัน:         python token_checker_gui.py
+Install first:  pip install PyKCS11 cryptography
+Also requires SafeNet Authentication Client (SAC) on this machine.
+Run:            python token_checker_gui.py
 """
 import platform
 import tkinter as tk
@@ -19,15 +19,17 @@ from cryptography import x509
 
 APP_TITLE = "Token Expiry Checker"
 DEFAULT_WARN_DAYS = 30
-PAD = 28  # ระยะขอบหลักของหน้าต่าง
+PAD = 28  # main window padding, in pixels
 
+# Default location of the SafeNet PKCS#11 library on each OS
 LIB_PATHS = {
     "Windows": r"C:\Windows\System32\eTPKCS11.dll",
     "Linux": "/usr/lib/libeToken.so",
     "Darwin": "/usr/local/lib/libeTPkcs11.dylib",
 }
 
-# minimal: พื้น 1 สี, ตัวหนังสือ 2 ระดับ, เส้นคั่นบางๆ, สีสถานะใช้แค่ที่ตัวเลขวัน
+# Minimal palette: one background, two text levels, thin dividers.
+# Status colors are used only for the days left, the status label and errors.
 THEMES = {
     "light": {
         "bg": "#FFFFFF", "text": "#111111", "muted": "#6B7280", "line": "#ECECEC",
@@ -43,19 +45,23 @@ THEMES = {
     },
 }
 
+# Status labels shown in the UI: ok = valid, warn = expiring soon, bad = expired
 STATUS_TEXT = {"ok": "ปกติ", "warn": "ใกล้หมดอายุ", "bad": "หมดอายุแล้ว"}
 IS_WINDOWS = platform.system() == "Windows"
 
 
-# ---------------------------------------------------------------- หน้าต่างใบรับรองของ Windows
+# ---------------------------------------------------------------- Windows certificate dialog
 def show_windows_cert_dialog(der, hwnd=0, title=None):
     """
-    เปิดหน้าต่างใบรับรองมาตรฐานของ Windows (ตัวเดียวกับที่ SACTools / certmgr ใช้)
-    เรียก CRYPT32.dll + CRYPTUI.dll ของ Windows ผ่าน ctypes — ไม่ต้องลงไลบรารีเพิ่ม
+    Open the standard Windows certificate dialog for a DER-encoded certificate.
+
+    Calls CRYPT32.dll and CRYPTUI.dll through ctypes, so no extra package is needed.
+    hwnd is the parent window handle; title is the dialog caption.
     """
     import ctypes
     from ctypes import wintypes
 
+    # Constants from wincrypt.h / cryptuiapi.h
     X509_ASN_ENCODING = 0x00000001
     PKCS_7_ASN_ENCODING = 0x00010000
     CERT_STORE_CERTIFICATE_CONTEXT = 1
@@ -63,35 +69,36 @@ def show_windows_cert_dialog(der, hwnd=0, title=None):
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     cryptui = ctypes.WinDLL("cryptui", use_last_error=True)
 
+    # Declare the signatures so 64-bit pointers are not truncated to int
     crypt32.CertCreateCertificateContext.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     crypt32.CertCreateCertificateContext.restype = ctypes.c_void_p
     crypt32.CertFreeCertificateContext.argtypes = [ctypes.c_void_p]
     crypt32.CertFreeCertificateContext.restype = wintypes.BOOL
     cryptui.CryptUIDlgViewContext.argtypes = [
         wintypes.DWORD,    # dwContextType
-        ctypes.c_void_p,   # pvContext (ใบรับรอง)
-        wintypes.HWND,     # หน้าต่างแม่
-        wintypes.LPCWSTR,  # ชื่อหัวหน้าต่าง
+        ctypes.c_void_p,   # pvContext (the certificate)
+        wintypes.HWND,     # hwnd (parent window)
+        wintypes.LPCWSTR,  # pwszTitle (dialog caption)
         wintypes.DWORD,    # flags
         ctypes.c_void_p,   # reserved
     ]
     cryptui.CryptUIDlgViewContext.restype = wintypes.BOOL
 
-    # แปลง bytes ของใบรับรอง (DER) เป็น "certificate context" ที่ Windows เข้าใจ
+    # Turn the DER bytes into a certificate context that Windows understands
     buf = (ctypes.c_ubyte * len(der)).from_buffer_copy(der)
     ctx = crypt32.CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, buf, len(der))
     if not ctx:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        # เปิดแบบ modal: โปรแกรมเรารอจนผู้ใช้ปิดหน้าต่างนี้
+        # Modal: this call returns only after the user closes the dialog
         cryptui.CryptUIDlgViewContext(CERT_STORE_CERTIFICATE_CONTEXT, ctx, hwnd, title, 0, None)
     finally:
-        crypt32.CertFreeCertificateContext(ctx)  # คืนหน่วยความจำให้ Windows เสมอ
+        crypt32.CertFreeCertificateContext(ctx)  # always release the context
 
 
-# ---------------------------------------------------------------- อ่าน token
+# ---------------------------------------------------------------- Token access
 def read_token(lib_path):
-    """คืนค่า (ข้อมูล token, รายการใบรับรอง) จาก token ตัวแรกที่เสียบอยู่"""
+    """Return (token info, list of certificates) from the first token plugged in."""
     lib = PyKCS11Lib()
     lib.load(lib_path)
 
@@ -99,7 +106,7 @@ def read_token(lib_path):
     if not slots:
         raise RuntimeError("ไม่พบ USB Token — เสียบ token แล้วกด ↻")
 
-    slot = slots[0]
+    slot = slots[0]  # only the first token is read
     info = lib.getTokenInfo(slot)
     token = {
         "label": info.label.strip(),
@@ -108,7 +115,7 @@ def read_token(lib_path):
     }
 
     certs = []
-    session = lib.openSession(slot)  # อ่าน cert ได้โดยไม่ต้อง login
+    session = lib.openSession(slot)  # certificates are public objects, so no login is needed
     try:
         for obj in session.findObjects([(CKA_CLASS, CKO_CERTIFICATE)]):
             der, label = session.getAttributeValue(obj, [CKA_VALUE, CKA_LABEL])
@@ -120,16 +127,18 @@ def read_token(lib_path):
                 "not_before": cert.not_valid_before_utc,
                 "not_after": cert.not_valid_after_utc,
                 "serial": format(cert.serial_number, "X"),
-                "der": bytes(der),  # เก็บตัวใบรับรองดิบไว้ ส่งให้หน้าต่างใบรับรองของ Windows
+                "der": bytes(der),  # raw certificate, passed to the Windows dialog
             })
     finally:
         session.closeSession()
 
+    # Soonest to expire first
     certs.sort(key=lambda c: c["not_after"])
     return token, certs
 
 
 def _get_cn(name):
+    """Return the Common Name, or the full distinguished name if there is none."""
     try:
         return name.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value
     except IndexError:
@@ -137,7 +146,7 @@ def _get_cn(name):
 
 
 def evaluate(cert, warn_days):
-    """คืนค่า (สถานะ, จำนวนวันที่เหลือ — ติดลบเมื่อหมดอายุแล้ว)"""
+    """Return (status, days left). Days are negative once the certificate has expired."""
     delta = cert["not_after"] - datetime.now(timezone.utc)
     if delta.total_seconds() < 0:
         return "bad", min(delta.days, -1)
@@ -146,8 +155,10 @@ def evaluate(cert, warn_days):
     return "ok", delta.days
 
 
-# ---------------------------------------------------------------- หน้าจอ
+# ---------------------------------------------------------------- User interface
 class App(tk.Tk):
+    """Main window. The UI is rebuilt from the state below whenever that state changes."""
+
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
@@ -163,15 +174,15 @@ class App(tk.Tk):
         self.certs = []
         self.error = None
         self.last_read = ""
-        self.selected = set()   # index ของใบที่เลือก
-        self.checked_at = {}    # index -> เวลาที่ตรวจ
+        self.selected = set()   # indexes of the selected certificates
+        self.checked_at = {}    # index -> time it was last checked
         self.result_text = ""
 
         self._make_fonts()
         self.reload(rebuild=False)
         self.build()
 
-    # ---------- ฟอนต์: ใช้ Leelawadee UI ถ้ามี (อ่านไทยสวยกว่า) ไม่งั้นใช้ Segoe UI
+    # ---------- Fonts: prefer Leelawadee UI (clearer Thai), then Segoe UI, then Tahoma
     def _make_fonts(self):
         families = set(tkfont.families(self))
         base = next((f for f in ("Leelawadee UI", "Segoe UI", "Tahoma") if f in families), "TkDefaultFont")
@@ -184,11 +195,12 @@ class App(tk.Tk):
 
     @property
     def t(self):
+        """Colors of the current theme."""
         return THEMES[self.theme_name]
 
-    # ---------- ชิ้นส่วนที่ใช้ซ้ำ
+    # ---------- Reusable widgets
     def _text_button(self, parent, text, command, font=None, fg=None):
-        """ปุ่มแบบตัวหนังสือล้วน ไม่มีกรอบ"""
+        """Borderless text button that darkens or lightens on hover."""
         t = self.t
         b = tk.Button(parent, text=text, command=command, font=font or self.f_body,
                       fg=fg or t["muted"], bg=t["bg"], activeforeground=t["text"],
@@ -199,10 +211,12 @@ class App(tk.Tk):
         return b
 
     def _line(self, parent):
+        """One-pixel horizontal divider."""
         return tk.Frame(parent, height=1, bg=self.t["line"])
 
-    # ---------- สร้างหน้าจอทั้งหมด (เรียกใหม่ตอนสลับธีม)
+    # ---------- Layout
     def build(self):
+        """Destroy and redraw the whole window (after a theme, selection or data change)."""
         t = self.t
         for w in self.winfo_children():
             w.destroy()
@@ -211,7 +225,7 @@ class App(tk.Tk):
         root = tk.Frame(self, bg=t["bg"])
         root.pack(fill="both", expand=True, padx=PAD, pady=(PAD - 4, 16))
 
-        # หัว: ชื่อ + ปุ่มไอคอน 3 ตัว
+        # Header: title and three buttons (packed right to left)
         head = tk.Frame(root, bg=t["bg"])
         head.pack(fill="x")
         tk.Label(head, text="ใบรับรอง", font=self.f_title, fg=t["text"], bg=t["bg"]).pack(side="left")
@@ -226,19 +240,19 @@ class App(tk.Tk):
             sub = "ไม่ได้เชื่อมต่อ token"
         tk.Label(root, text=sub, font=self.f_small, fg=t["muted"], bg=t["bg"], anchor="w").pack(fill="x", pady=(2, 0))
 
-        # ตั้งค่า (ซ่อนไว้ กด "ตั้งค่า" ถึงจะโชว์)
+        # Settings panel, hidden until the settings button is clicked
         if self.show_settings:
             self._build_settings(root)
 
         tk.Frame(root, height=14, bg=t["bg"]).pack()
         self._line(root).pack(fill="x")
 
-        # รายการใบรับรอง (เลื่อนได้)
+        # Scrollable certificate list
         self.list_wrap = tk.Frame(root, bg=t["bg"])
         self.list_wrap.pack(fill="both", expand=True)
         self._build_list()
 
-        # ท้าย: เลือกทั้งหมด · สรุปผล · ปุ่มตรวจ
+        # Footer: select all, result summary, check button
         self._line(root).pack(fill="x")
         foot = tk.Frame(root, bg=t["bg"])
         foot.pack(fill="x", pady=(12, 0))
@@ -259,6 +273,7 @@ class App(tk.Tk):
         check.pack(side="right")
 
     def _build_settings(self, root):
+        """Draw the settings panel: warning threshold and PKCS#11 library path."""
         t = self.t
         box = tk.Frame(root, bg=t["bg"])
         box.pack(fill="x", pady=(14, 0))
@@ -283,10 +298,11 @@ class App(tk.Tk):
         self._text_button(row2, "โหลด", self.reload, fg=t["text"]).pack(side="left")
 
     def _build_list(self):
-        """วาดรายการใบรับรองใหม่ (เรียกตอนเลือก / เปลี่ยนค่าเตือน / ตรวจ)"""
+        """Redraw the certificate list, e.g. after the warning threshold changes."""
         t = self.t
         for w in self.list_wrap.winfo_children():
             w.destroy()
+        # Drop the old wheel binding, which points at the canvas just destroyed
         self.unbind_all("<MouseWheel>")
 
         if self.error or not self.certs:
@@ -296,6 +312,7 @@ class App(tk.Tk):
                      ).pack(anchor="w", pady=20)
             return
 
+        # Tkinter frames cannot scroll, so the rows live in a frame inside a canvas
         canvas = tk.Canvas(self.list_wrap, bg=t["bg"], highlightthickness=0, bd=0)
         inner = tk.Frame(canvas, bg=t["bg"])
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -312,6 +329,7 @@ class App(tk.Tk):
                 self._line(inner).pack(fill="x")
 
     def _build_row(self, parent, i, c, status, days):
+        """Draw one certificate row: checkbox, name and details, days left."""
         t = self.t
         row = tk.Frame(parent, bg=t["bg"])
         row.pack(fill="x", pady=12)
@@ -322,7 +340,7 @@ class App(tk.Tk):
                        activeforeground=t["text"], relief="flat", bd=0, highlightthickness=0,
                        cursor="hand2").pack(side="left", anchor="n", pady=(2, 0))
 
-        # ขวา: จำนวนวัน (สีตามสถานะ) + คำบอกสถานะตัวเล็ก
+        # Right: days left, status label and a link to view the certificate
         right = tk.Frame(row, bg=t["bg"])
         right.pack(side="right", anchor="n")
         days_txt = f"{days} วัน" if days >= 0 else f"เกิน {-days} วัน"
@@ -331,7 +349,7 @@ class App(tk.Tk):
         self._text_button(right, "ดูใบรับรอง", lambda: self.show_detail(i), font=self.f_small
                           ).pack(anchor="e", pady=(2, 0))
 
-        # กลาง: ชื่อ + ผู้ออก · วันหมดอายุ (· ตรวจแล้ว)
+        # Middle: name, then issuer, expiry date and last check time
         mid = tk.Frame(row, bg=t["bg"])
         mid.pack(side="left", fill="x", expand=True, padx=(10, 12))
         name = tk.Label(mid, text=c["name"], font=self.f_name, fg=t["text"], bg=t["bg"],
@@ -342,12 +360,13 @@ class App(tk.Tk):
             meta += f"  ·  ✓ ตรวจแล้ว {self.checked_at[i]}"
         tk.Label(mid, text=meta, font=self.f_small, fg=t["muted"], bg=t["bg"], anchor="w").pack(fill="x")
 
-        # คลิกชื่อ = เลือก/ยกเลิก, ดับเบิลคลิก = ดูรายละเอียด
+        # Click the name to toggle selection, double-click to view details
         name.bind("<Button-1>", lambda e: self.set_selected(i, i not in self.selected))
         name.bind("<Double-Button-1>", lambda e: self.show_detail(i))
 
-    # ---------- การทำงาน
+    # ---------- Actions
     def _warn_days(self):
+        """Return the warning threshold, or the default if the input is not a positive number."""
         try:
             n = int(self.warn_days.get())
             return n if n > 0 else DEFAULT_WARN_DAYS
@@ -355,13 +374,14 @@ class App(tk.Tk):
             return DEFAULT_WARN_DAYS
 
     def reload(self, rebuild=True):
+        """Read the token again and reset the selection and check results."""
         try:
             self.token, self.certs = read_token(self.lib_path.get())
             self.error = None
         except Exception as e:  # noqa: BLE001
             self.token, self.certs = None, []
             self.error = f"อ่าน token ไม่ได้ — {e}"
-        self.selected = set(range(len(self.certs)))  # เลือกทุกใบไว้ตั้งต้น
+        self.selected = set(range(len(self.certs)))  # select everything by default
         self.checked_at = {}
         self.result_text = ""
         self.last_read = datetime.now().strftime("%d/%m/%Y %H:%M")
@@ -369,14 +389,17 @@ class App(tk.Tk):
             self.build()
 
     def toggle_theme(self):
+        """Switch between the light and dark themes."""
         self.theme_name = "dark" if self.theme_name == "light" else "light"
         self.build()
 
     def toggle_settings(self):
+        """Show or hide the settings panel."""
         self.show_settings = not self.show_settings
         self.build()
 
     def set_selected(self, i, on):
+        """Select or deselect certificate i."""
         if on:
             self.selected.add(i)
         else:
@@ -385,13 +408,14 @@ class App(tk.Tk):
         self.build()
 
     def toggle_all(self):
+        """Select every certificate, or clear the selection if all are selected."""
         total = len(self.certs)
         self.selected = set() if len(self.selected) == total else set(range(total))
         self.result_text = ""
         self.build()
 
     def check_selected(self):
-        """ตรวจเฉพาะใบที่เลือก — สรุปผลไว้ที่แถบล่าง แทนการเด้งหน้าต่าง"""
+        """Check only the selected certificates and show the summary in the footer."""
         warn = self._warn_days()
         now = datetime.now().strftime("%H:%M")
         counts = {"ok": 0, "warn": 0, "bad": 0}
@@ -404,17 +428,18 @@ class App(tk.Tk):
         self.build()
 
     def show_detail(self, i):
+        """Show the details of certificate i."""
         c = self.certs[i]
-        # Windows: เปิดหน้าต่างใบรับรองมาตรฐาน (แท็บ General / Details / Certification Path)
+        # Windows: use the standard dialog (General / Details / Certification Path tabs)
         if IS_WINDOWS:
             try:
-                hwnd = int(self.wm_frame(), 16)  # handle ของหน้าต่างโปรแกรม → dialog จะลอยอยู่บนหน้าต่างเรา
+                hwnd = int(self.wm_frame(), 16)  # our window handle, so the dialog stays on top of it
                 show_windows_cert_dialog(c["der"], hwnd, c["name"])
                 return
-            except Exception as e:  # noqa: BLE001 — เปิดไม่ได้ก็ใช้หน้าต่างแบบง่ายแทน
+            except Exception as e:  # noqa: BLE001 - fall back to the plain message box
                 print(f"เปิดหน้าต่างใบรับรองของ Windows ไม่ได้: {e}")
 
-        # OS อื่น หรือเปิดของ Windows ไม่ได้: แสดงข้อมูลแบบข้อความ
+        # Other systems, or if the Windows dialog failed: show the details as text
         fmt = "%d/%m/%Y %H:%M"
         messagebox.showinfo(APP_TITLE, (
             f"{c['name']}\n\n"
