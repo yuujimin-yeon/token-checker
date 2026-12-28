@@ -16,6 +16,17 @@
 1. ติดตั้ง SafeNet Authentication Client (SAC)
 2. `pip install PyKCS11 cryptography`
 
+### ทำไมต้องติดตั้ง SAC
+โปรแกรมคุยกับ token ผ่านไฟล์ `eTPKCS11.dll` ซึ่งมากับ SAC ถ้าไม่มีไฟล์นี้จะอ่านใบรับรองไม่ได้
+
+```
+โปรแกรม → eTPKCS11.dll (มากับ SAC) → USB token
+```
+
+- **เครื่องที่ใช้ไฟล์ .exe ก็ต้องลง SAC** เพราะใน .exe ไม่มี DLL ตัวนี้
+- **ไม่ได้แนบ DLL มาใน repo** เพราะเป็นลิขสิทธิ์ของ Thales ให้ขอตัวติดตั้ง SAC จาก CA ที่ออกใบรับรองให้
+- **token ยี่ห้ออื่น** ให้ลงไดรเวอร์ของยี่ห้อนั้นแทน แล้วใส่ path ของไฟล์ PKCS#11 ในช่อง "ตั้งค่า"
+
 ## ใช้งาน
 ```
 python token_checker_gui.py
