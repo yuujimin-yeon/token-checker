@@ -1,24 +1,27 @@
 """
 Token Expiry Checker - shows when the certificates in a SafeNet eToken expire (minimal UI).
 - Reads certificates over PKCS#11 (no PIN required, works offline)
+- Opens certificate files (.cer / .crt / .pem) too, with no token or SAC needed
 - Check selected certificates, or all of them
 - Light / dark theme
 
-Install first:  pip install PyKCS11 cryptography
-Also requires SafeNet Authentication Client (SAC) on this machine.
+Install first:  pip install -r requirements.txt
+Reading a token also requires SafeNet Authentication Client (SAC) on this machine.
 Run:            python token_checker_gui.py
 """
 import platform
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from datetime import datetime, timezone
+from pathlib import Path
 
-from PyKCS11 import PyKCS11Lib, CKA_CLASS, CKO_CERTIFICATE, CKA_VALUE, CKA_LABEL
 from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 
 APP_TITLE = "Token Expiry Checker"
 DEFAULT_WARN_DAYS = 30
+DOUBLE_CLICK_MS = 500
 PAD = 28  # main window padding, in pixels
 
 # Default location of the SafeNet PKCS#11 library on each OS
@@ -99,6 +102,9 @@ def show_windows_cert_dialog(der, hwnd=0, title=None):
 # ---------------------------------------------------------------- Token access
 def read_token(lib_path):
     """Return (token info, list of certificates) from the first token plugged in."""
+    # Imported here so that certificate files can be opened even without PyKCS11
+    from PyKCS11 import PyKCS11Lib, CKA_CLASS, CKO_CERTIFICATE, CKA_VALUE, CKA_LABEL
+
     lib = PyKCS11Lib()
     lib.load(lib_path)
 
@@ -120,21 +126,36 @@ def read_token(lib_path):
         for obj in session.findObjects([(CKA_CLASS, CKO_CERTIFICATE)]):
             der, label = session.getAttributeValue(obj, [CKA_VALUE, CKA_LABEL])
             cert = x509.load_der_x509_certificate(bytes(der))
-            certs.append({
-                "label": label,
-                "name": _get_cn(cert.subject),
-                "issuer": _get_cn(cert.issuer),
-                "not_before": cert.not_valid_before_utc,
-                "not_after": cert.not_valid_after_utc,
-                "serial": format(cert.serial_number, "X"),
-                "der": bytes(der),  # raw certificate, passed to the Windows dialog
-            })
+            certs.append(_cert_info(cert, label))
     finally:
         session.closeSession()
 
-    # Soonest to expire first
-    certs.sort(key=lambda c: c["not_after"])
     return token, certs
+
+
+def read_cert_file(path):
+    """Return the certificates in a .cer / .crt / .pem file (DER or PEM encoded)."""
+    data = Path(path).read_bytes()
+    if b"-----BEGIN CERTIFICATE-----" in data:
+        certs = x509.load_pem_x509_certificates(data)  # a PEM file may hold several
+    else:
+        certs = [x509.load_der_x509_certificate(data)]
+    name = Path(path).name
+    return [_cert_info(cert, name, source=name) for cert in certs]
+
+
+def _cert_info(cert, label, source=None):
+    """Collect what the UI needs. source is the file name, or None if read from the token."""
+    return {
+        "label": label,
+        "name": _get_cn(cert.subject),
+        "issuer": _get_cn(cert.issuer),
+        "not_before": cert.not_valid_before_utc,
+        "not_after": cert.not_valid_after_utc,
+        "serial": format(cert.serial_number, "X"),
+        "der": cert.public_bytes(Encoding.DER),  # raw certificate, passed to the Windows dialog
+        "source": source,
+    }
 
 
 def _get_cn(name):
@@ -171,12 +192,15 @@ class App(tk.Tk):
         self.show_settings = False
 
         self.token = None
-        self.certs = []
+        self.token_certs = []   # read from the token
+        self.file_certs = []    # opened from files; kept when the token is read again
+        self.certs = []         # both of the above, as shown in the list
         self.error = None
         self.last_read = ""
         self.selected = set()   # indexes of the selected certificates
         self.checked_at = {}    # index -> time it was last checked
         self.result_text = ""
+        self.last_click = (None, 0)  # (index, time in ms) of the last click on a name
 
         self._make_fonts()
         self.reload(rebuild=False)
@@ -225,7 +249,7 @@ class App(tk.Tk):
         root = tk.Frame(self, bg=t["bg"])
         root.pack(fill="both", expand=True, padx=PAD, pady=(PAD - 4, 16))
 
-        # Header: title and three buttons (packed right to left)
+        # Header: title and four buttons (packed right to left)
         head = tk.Frame(root, bg=t["bg"])
         head.pack(fill="x")
         tk.Label(head, text="ใบรับรอง", font=self.f_title, fg=t["text"], bg=t["bg"]).pack(side="left")
@@ -233,6 +257,7 @@ class App(tk.Tk):
         self._text_button(head, "☾" if self.theme_name == "light" else "☀",
                           self.toggle_theme, font=self.f_icon).pack(side="right")
         self._text_button(head, "ตั้งค่า", self.toggle_settings).pack(side="right")
+        self._text_button(head, "เปิดไฟล์ .cer", self.open_files).pack(side="right")
 
         if self.token:
             sub = f"{self.token['model'] or self.token['label']}  ·  S/N {self.token['serial']}  ·  อ่านเมื่อ {self.last_read}"
@@ -305,8 +330,11 @@ class App(tk.Tk):
         # Drop the old wheel binding, which points at the canvas just destroyed
         self.unbind_all("<MouseWheel>")
 
-        if self.error or not self.certs:
+        # A token error is shown only when there is nothing else to list
+        if not self.certs:
             msg = self.error or "ไม่พบใบรับรองใน token นี้"
+            if self.error:
+                msg += "\n\nถ้ามีไฟล์ใบรับรอง กด \"เปิดไฟล์ .cer\" เพื่อดูวันหมดอายุได้โดยไม่ต้องใช้ token"
             tk.Label(self.list_wrap, text=msg, font=self.f_body, bg=t["bg"],
                      fg=t["bad"] if self.error else t["muted"], wraplength=520, justify="left"
                      ).pack(anchor="w", pady=20)
@@ -346,23 +374,27 @@ class App(tk.Tk):
         days_txt = f"{days} วัน" if days >= 0 else f"เกิน {-days} วัน"
         tk.Label(right, text=days_txt, font=self.f_days, fg=t[status], bg=t["bg"]).pack(anchor="e")
         tk.Label(right, text=STATUS_TEXT[status], font=self.f_small, fg=t[status], bg=t["bg"]).pack(anchor="e")
-        self._text_button(right, "ดูใบรับรอง", lambda: self.show_detail(i), font=self.f_small
-                          ).pack(anchor="e", pady=(2, 0))
+        links = tk.Frame(right, bg=t["bg"])
+        links.pack(anchor="e", pady=(2, 0))
+        self._text_button(links, "ดูใบรับรอง", lambda: self.show_detail(i), font=self.f_small).pack(side="right")
+        if c["source"]:
+            self._text_button(links, "เอาออก", lambda: self.remove_file_cert(c), font=self.f_small).pack(side="right")
 
         # Middle: name, then issuer, expiry date and last check time
         mid = tk.Frame(row, bg=t["bg"])
-        mid.pack(side="left", fill="x", expand=True, padx=(10, 12))
+        mid.pack(side="left", anchor="n", fill="x", expand=True, padx=(10, 12))
         name = tk.Label(mid, text=c["name"], font=self.f_name, fg=t["text"], bg=t["bg"],
                         anchor="w", cursor="hand2")
         name.pack(fill="x")
         meta = f"{c['issuer']}  ·  หมดอายุ {c['not_after'].astimezone().strftime('%d/%m/%Y')}"
+        if c["source"]:
+            meta += f"  ·  ไฟล์ {c['source']}"
         if i in self.checked_at:
             meta += f"  ·  ✓ ตรวจแล้ว {self.checked_at[i]}"
         tk.Label(mid, text=meta, font=self.f_small, fg=t["muted"], bg=t["bg"], anchor="w").pack(fill="x")
 
         # Click the name to toggle selection, double-click to view details
-        name.bind("<Button-1>", lambda e: self.set_selected(i, i not in self.selected))
-        name.bind("<Double-Button-1>", lambda e: self.show_detail(i))
+        name.bind("<Button-1>", lambda e: self._on_name_click(i, e.time))
 
     # ---------- Actions
     def _warn_days(self):
@@ -376,17 +408,67 @@ class App(tk.Tk):
     def reload(self, rebuild=True):
         """Read the token again and reset the selection and check results."""
         try:
-            self.token, self.certs = read_token(self.lib_path.get())
+            self.token, self.token_certs = read_token(self.lib_path.get())
             self.error = None
         except Exception as e:  # noqa: BLE001
-            self.token, self.certs = None, []
+            self.token, self.token_certs = None, []
             self.error = f"อ่าน token ไม่ได้ — {e}"
+        self._merge_certs()
         self.selected = set(range(len(self.certs)))  # select everything by default
         self.checked_at = {}
         self.result_text = ""
         self.last_read = datetime.now().strftime("%d/%m/%Y %H:%M")
         if rebuild:
             self.build()
+
+    def _merge_certs(self):
+        """Rebuild the shown list: token first, then files not already there, soonest expiry first."""
+        unique = {}
+        for c in self.token_certs + self.file_certs:
+            unique.setdefault(c["der"], c)
+        self.certs = sorted(unique.values(), key=lambda c: c["not_after"])
+
+    def _update_list(self, newly_selected=()):
+        """Merge again while keeping selection and check times, whose indexes may shift."""
+        selected = {self.certs[i]["der"] for i in self.selected} | set(newly_selected)
+        checked = {self.certs[i]["der"]: at for i, at in self.checked_at.items()}
+        self._merge_certs()
+        self.selected = {i for i, c in enumerate(self.certs) if c["der"] in selected}
+        self.checked_at = {i: checked[c["der"]] for i, c in enumerate(self.certs) if c["der"] in checked}
+
+    def open_files(self):
+        """Let the user pick certificate files and add them to the list."""
+        paths = filedialog.askopenfilenames(
+            parent=self, title="เลือกไฟล์ใบรับรอง",
+            filetypes=[("ไฟล์ใบรับรอง", "*.cer *.crt *.pem *.der"), ("ทุกไฟล์", "*.*")])
+        if paths:
+            self.add_files(paths)
+
+    def add_files(self, paths):
+        """Add certificates from files. Unreadable files are reported; the rest are still added."""
+        found, failed = [], []
+        for path in paths:
+            try:
+                found += read_cert_file(path)
+            except (OSError, ValueError):
+                failed.append(Path(path).name)
+
+        before = len(self.certs)
+        self.file_certs += found
+        self._update_list(newly_selected=[c["der"] for c in found])
+        added = len(self.certs) - before
+        if found:
+            self.result_text = f"เพิ่ม {added} ใบจากไฟล์" if added else "ใบรับรองนี้อยู่ในรายการแล้ว"
+        self.build()
+        if failed:
+            messagebox.showerror(APP_TITLE, "เปิดไฟล์นี้เป็นใบรับรองไม่ได้:\n" + "\n".join(failed), parent=self)
+
+    def remove_file_cert(self, cert):
+        """Remove a certificate that was opened from a file (the file itself is not touched)."""
+        self.file_certs = [c for c in self.file_certs if c["der"] != cert["der"]]
+        self._update_list()
+        self.result_text = ""
+        self.build()
 
     def toggle_theme(self):
         """Switch between the light and dark themes."""
@@ -397,6 +479,19 @@ class App(tk.Tk):
         """Show or hide the settings panel."""
         self.show_settings = not self.show_settings
         self.build()
+
+    def _on_name_click(self, i, time_ms):
+        """Toggle on each click; a quick second click also opens the details.
+
+        <Double-Button-1> cannot be used: the first click rebuilds the list, so Tk sees
+        the second one on a new widget. The second toggle restores the original selection.
+        """
+        last_i, last_time = self.last_click
+        is_double = last_i == i and 0 <= time_ms - last_time < DOUBLE_CLICK_MS
+        self.last_click = (None, 0) if is_double else (i, time_ms)
+        self.set_selected(i, i not in self.selected)
+        if is_double:
+            self.show_detail(i)
 
     def set_selected(self, i, on):
         """Select or deselect certificate i."""

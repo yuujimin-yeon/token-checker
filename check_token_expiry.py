@@ -1,7 +1,7 @@
 """
 Command-line check of certificate expiry dates in a SafeNet eToken (over PKCS#11).
 
-Install first:  pip install PyKCS11 cryptography
+Install first:  pip install -r requirements.txt
 Also requires SafeNet Authentication Client (SAC) on this machine.
 Usage:          python check_token_expiry.py [path to PKCS#11 library]
 

@@ -1,2 +1,2 @@
 PyKCS11
-cryptography
+cryptography>=42

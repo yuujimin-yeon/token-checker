@@ -4,7 +4,7 @@
 
 ![หน้าตาโปรแกรม (minimal)](docs/screenshot-minimal.png)
 
-> ภาพจากหน้าจำลอง หน้าตาจริงบน Windows อาจต่างเล็กน้อย (checkbox และฟอนต์ของระบบ)
+> ภาพจากโปรแกรมที่รันบน Linux กับ token จำลองและข้อมูลตัวอย่าง บน Windows ฟอนต์และ checkbox อาจต่างเล็กน้อย
 
 ## ไฟล์
 - `token_checker_gui.py` — โปรแกรมหน้าต่าง (หน้าตา minimal, ธีมสว่าง/มืด, เลือกใบที่จะตรวจได้,
@@ -14,7 +14,11 @@
 
 ## ติดตั้ง
 1. ติดตั้ง SafeNet Authentication Client (SAC)
-2. `pip install PyKCS11 cryptography`
+2. `pip install -r requirements.txt`
+
+### ใช้โดยไม่มี SAC หรือ token
+ถ้าแค่อยากดูวันหมดอายุ กด **"เปิดไฟล์ .cer"** แล้วเลือกไฟล์ใบรับรอง (`.cer` `.crt` `.pem` `.der` เลือกได้หลายไฟล์)
+ไฟล์นี้ export จากเครื่องที่มี SAC ได้ โดยไม่ต้องเลือก private key เมื่อต่ออายุแล้วต้อง export ใหม่
 
 ### ทำไมต้องติดตั้ง SAC
 โปรแกรมคุยกับ token ผ่านไฟล์ `eTPKCS11.dll` ซึ่งมากับ SAC ถ้าไม่มีไฟล์นี้จะอ่านใบรับรองไม่ได้
